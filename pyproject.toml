@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sharebus-local"
-version = "0.1.0a1"
+version = "0.2.0a1"
 description = "A local collaboration bus for supported native AI conversations"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -19,6 +19,8 @@ dependencies = ["mcp==1.30.0", "pydantic>=2,<3"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8,<10", "build>=1,<2"]
+desktop = ["pywebview>=6.2,<7; sys_platform == 'win32'"]
+word = ["pywin32>=306; sys_platform == 'win32'"]
 
 [project.scripts]
 sharebus = "sharebus_cli:main"
@@ -35,6 +37,13 @@ sharebus_runtime = "outputs/sharebus"
 sharebus_runtime = [
   "SPEC.md",
   "web/index.html",
+  "web/assets/console-app.js",
+  "web/assets/console-style.css",
+  "web/assets/console-classic.html",
+  "web/assets/human-view.js",
+  "web/assets/orchestration-view.js",
+  "web/assets/session-inspector.js",
+  "examples/word_document.py",
   "web/assets/favicon.svg",
   "web/assets/PretendardVariable.woff2",
   "web/assets/Pretendard-LICENSE.txt",

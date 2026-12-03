@@ -40,7 +40,7 @@ runtime = Path(find_spec("sharebus_runtime").origin).parent
 assert callable(sharebus_runtime.Client), "Original compatibility import must remain available"
 assert version("mcp") == "1.30.0"
 metadata = distribution("sharebus-local")
-assert metadata.version == "0.1.0a1"
+assert metadata.version == "0.2.0a1"
 assert any(item.startswith("mcp==1.30.0") for item in metadata.requires or [])
 required = (
     "sharebus.py", "mcp_server.py", "sidecar_registry.py", "SPEC.md", "web/index.html",

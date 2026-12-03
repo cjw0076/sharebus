@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PINS = {
     "codex_bridge.py": "ac1a0e7dd29625f82f6fea33d331ec767d0c13bd27c6da87d0eb01c687c5daa7",
     "antigravity_bridge.py": "322b9686fb79cc0d9422a73292c2835998a236e260a1a37e1c00242f4a753916",
-    "commands/sharebus/SKILL.md": "9c2f82314ec3213a7115d1be315425607ec6c96aeb73e9087f89c37e93094adb",
+    "commands/sharebus/SKILL.md": "1af1481292df73ce5fc7758f247ec2571a5635ada75e99c5d744fd5029cae36b",
 }
 UPSTREAM = {
     "happy/LICENSE": "e251d0448ef3ce023c20ebac9b90a7d8642b1434825838247d6e457668eb3e00",
@@ -39,6 +39,9 @@ def scan_bytes(name: str, data: bytes) -> list[str]:
             or path.name in MEDIA or path.suffix.lower() in {".token", ".sqlite3", ".sqlite", ".db", ".pyc"}):
         findings.append(f"forbidden public path: {name}")
     if b"\0" in data:
+        if (path.as_posix().endswith("packaging/windows/ShareBus.ico")
+                and hashlib.sha256(data).hexdigest() == "270108f2a96cff8372deffccb8d55aa29f2915fc238eaaf61fcdb204bd2a43e9"):
+            return findings
         if (name.endswith("web/assets/PretendardVariable.woff2")
                 and hashlib.sha256(data).hexdigest() == "9599f12fd42fc0bce1cd50b47a0c022e108d7aa64dd0d1bb0ed44f3282d900b4"):
             return findings

@@ -1,4 +1,10 @@
-# Source alpha and packaged-app acceptance
+# ShareBus release acceptance
+
+This table records historical 0.1 source-alpha acceptance. For the 0.2 Windows desktop preview, use the versioned release, its checksums and the current installation instructions. Platform acceptance is specific to the tested operating system and adapter.
+
+[Windows 0.2.0-alpha.1](https://github.com/cjw0076/sharebus/releases/tag/v0.2.0-alpha.1)
+
+## 0.1 archive
 
 Every claim needs evidence from the selected source. Source alpha publication and distribution of a working consumer package have separate acceptance. Updated 2026-10-28: `0.1.0a1` source is public; `v0.1.0-alpha.1` remains a planned, unpublished tag. No release or end-user installer has been published.
 

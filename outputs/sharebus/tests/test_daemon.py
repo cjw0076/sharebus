@@ -50,6 +50,69 @@ class FakeAdapter:
 
 
 class DaemonTests(unittest.TestCase):
+    def test_direct_prompt_requires_native_service_and_operator_controls_roots(self):
+        sender, token = self.server.store.register("codex", "Sender")
+        target, _ = self.server.store.register("claude", "Target", mode="managed_new")
+        body = {"target": target["id"], "body": "검토해 주세요", "request_id": "qa-1"}
+        self.assertFalse(self.request("/api/state")[1]["agent_roots_enabled"])
+        self.assertEqual(self.request("/api/agent-roots", {"enabled": True}, token=token)[0], 403)
+        for invalid in ({"enabled": "true"}, {"enabled": True, "sender": sender["id"]}):
+            self.assertEqual(self.request("/api/agent-roots", invalid)[0], 400)
+        self.assertEqual(self.request("/api/agent-roots", {"enabled": True})[:2], (200, {"agent_roots_enabled": True}))
+        self.assertTrue(self.request("/api/state", token=token)[1]["agent_roots_enabled"])
+        self.assertEqual(self.request("/api/prompt", body, token=token)[0], 409)
+        self.server.native_enabled = True
+        self.assertEqual(self.request("/api/prompt", {**body, "actor": "user"}, token=token)[0], 400)
+        self.assertEqual(self.request("/api/prompt", body, token=None)[0], 401)
+        self.server.avalokita_peer = lambda *_: self.fail("Standalone prompt reached hosted handler")
+        self.assertEqual(self.request("/api/prompt", body, token=token)[0], 409)
+        self.assertEqual(self.request("/api/agent-roots", {"enabled": False})[0], 409)
+        self.assertEqual(self.request("/api/prompt/job", token=token)[0], 409)
+        self.assertEqual(self.server.store.jobs(), [])
+
+    def test_human_view_operator_auth_and_cursor(self):
+        _, token = self.server.store.register("codex", "Sender")
+        self.assertEqual(self.request("/api/human-view", token=None)[0], 401)
+        self.assertEqual(self.request("/api/human-view", token=token)[0], 403)
+        for query in ("before=", "before=1&before=2", "before=0", "before=9999999999999999999", "seq=1"):
+            self.assertEqual(self.request("/api/human-view?" + query)[0], 400)
+        status, view, _ = self.request("/api/human-view?before=1")
+        self.assertEqual(status, 200)
+        self.assertEqual(set(view), {"messages", "next_before"})
+
+    def test_state_reports_direct_targets_for_this_actor_and_dispatcher(self):
+        _, token = self.server.store.register("codex", "Sender")
+        target, _ = self.server.store.register("claude", "Managed", mode="managed_new")
+        self.server.store.register("codex", "Polling")
+        def targets(token="default"):
+            status, state, _ = self.request("/api/state", token=token)
+            self.assertEqual(status, 200)
+            return state["direct_prompt_supported"], {a["id"] for a in state["agents"] if a["direct_prompt_available"]}
+        self.assertEqual(targets(), (False, set()))
+        self.server.native_enabled = True
+        self.assertEqual(targets(), (True, {target["id"]}))
+        self.assertEqual(targets(token), (True, set()))
+        self.request("/api/agent-roots", {"enabled": True})
+        self.assertEqual(targets(token), (True, {target["id"]}))
+        self.server.store.set_paused(True)
+        self.assertEqual(targets(), (True, set()))
+        self.server.store.set_paused(False)
+        self.server.store.update_agent(target["id"], state="paused")
+        self.assertEqual(targets(), (True, set()))
+        self.server.avalokita_peer = lambda *_: None
+        self.assertEqual(targets(), (False, set()))
+
+    def test_download_preserves_unicode_filename_and_extension(self):
+        agent, _ = self.server.store.register("other", "Word")
+        record = self.server.store.publish(agent["id"], text="binary payload", filename="한글 100%.docx")
+        req = Request(self.server.url + "/api/artifacts/" + record["id"],
+                      headers={"Authorization": "Bearer " + self.token})
+        with urlopen(req, timeout=5) as response:
+            self.assertEqual(response.read(), b"binary payload")
+            self.assertEqual(response.headers["Content-Disposition"],
+                             "attachment; filename=\"sharebus-download.docx\"; "
+                             "filename*=UTF-8''%ED%95%9C%EA%B8%80%20100%25.docx")
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory(prefix="sharebus-http-")
         self.root = Path(self.directory.name)

@@ -370,6 +370,7 @@ def test_supervisor_selects_native_codex_queue_without_marking_work_completed(bu
     assert own["active_root"] == job["root_id"]
     server = object.__new__(BusHTTPServer)
     server.store, server.native_enabled, server.discovery, server.discovery_state = bus.store, True, [], "ready"
+    server.avalokita_peer, server.stopping = None, False
     server.supervisor = supervisor
     public = server.state(bus.agent["id"])["own_agent"]
     assert not public["wake_supported"] and public["attachment_status"] == "native_bridge_pending_verification"

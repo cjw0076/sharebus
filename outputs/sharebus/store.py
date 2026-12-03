@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import secrets
 import sqlite3
 import stat
@@ -114,6 +115,15 @@ class BusStore:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY,value TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS session_process (
+                    id TEXT PRIMARY KEY, agent TEXT NOT NULL, generation INTEGER NOT NULL, pid INTEGER NOT NULL,
+                    executable TEXT NOT NULL, cwd TEXT NOT NULL, started REAL NOT NULL, ended REAL,
+                    exit_code INTEGER, model TEXT, subscription_only INTEGER NOT NULL, relay_tools INTEGER NOT NULL);
+                CREATE INDEX IF NOT EXISTS session_process_history ON session_process(agent,started);
+                CREATE TABLE IF NOT EXISTS session_file (agent TEXT NOT NULL, launch TEXT NOT NULL,
+                    operation TEXT NOT NULL,path TEXT NOT NULL,seen REAL NOT NULL,UNIQUE(agent,launch,operation,path));
+                CREATE TABLE IF NOT EXISTS session_operation (agent TEXT NOT NULL,route TEXT NOT NULL,
+                    uses INTEGER NOT NULL,last_seen REAL NOT NULL,PRIMARY KEY(agent,route));
                 CREATE TABLE IF NOT EXISTS agents (
                     id TEXT PRIMARY KEY,provider TEXT NOT NULL,label TEXT NOT NULL,
                     capabilities TEXT NOT NULL,mode TEXT NOT NULL,token_hash TEXT NOT NULL UNIQUE,role TEXT NOT NULL DEFAULT '',
@@ -136,6 +146,28 @@ class BusStore:
                     UNIQUE(event_id,agent_id)
                 );
                 CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(agent_id,state,created_at);
+                CREATE TABLE IF NOT EXISTS wrapped_sessions (
+                    agent_id TEXT PRIMARY KEY, lease_hash TEXT NOT NULL, expires_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS task_lessons (
+                    id TEXT PRIMARY KEY, family TEXT NOT NULL, base TEXT, job_id TEXT NOT NULL REFERENCES jobs(id),
+                    proposer TEXT NOT NULL, strategy TEXT NOT NULL, advice TEXT NOT NULL, signature TEXT NOT NULL,
+                    state TEXT NOT NULL, reviewer TEXT, created REAL NOT NULL, decided REAL,
+                    UNIQUE(family,job_id)
+                );
+                CREATE INDEX IF NOT EXISTS task_lessons_family ON task_lessons(family,state,decided);
+                CREATE TABLE IF NOT EXISTS lesson_exposures (
+                    job_id TEXT PRIMARY KEY REFERENCES jobs(id), revision TEXT NOT NULL REFERENCES task_lessons(id),
+                    similarity REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS direct_prompts (
+                    sender TEXT NOT NULL,request_id TEXT NOT NULL,job_id TEXT NOT NULL UNIQUE REFERENCES jobs(id),
+                    result_event_id TEXT REFERENCES events(id),current_job_id TEXT REFERENCES jobs(id),PRIMARY KEY(sender,request_id)
+                );
+                CREATE INDEX IF NOT EXISTS human_feed_events ON events(seq DESC)
+                    WHERE recipient='user' AND kind IN ('question','result');
+                CREATE INDEX IF NOT EXISTS human_reply_events ON events(json_extract(metadata,'$.in_reply_to'))
+                    WHERE sender='user';
                 CREATE TABLE IF NOT EXISTS artifacts (
                     id TEXT PRIMARY KEY,owner TEXT NOT NULL,filename TEXT NOT NULL,
                     relative_path TEXT NOT NULL,sha256 TEXT NOT NULL,size INTEGER NOT NULL,
@@ -161,6 +193,9 @@ class BusStore:
                     agent_id TEXT PRIMARY KEY,state TEXT NOT NULL,note TEXT NOT NULL,updated_at REAL NOT NULL
                 );
             """)
+            if "current_job_id" not in {row[1] for row in db.execute("PRAGMA table_info(direct_prompts)")}:
+                db.execute("ALTER TABLE direct_prompts ADD COLUMN current_job_id TEXT REFERENCES jobs(id)")
+            db.execute("CREATE UNIQUE INDEX IF NOT EXISTS direct_prompt_current ON direct_prompts(current_job_id)")
             if "role" not in {row[1] for row in db.execute("PRAGMA table_info(agents)")}:
                 db.execute("ALTER TABLE agents ADD COLUMN role TEXT NOT NULL DEFAULT ''")
             if "channel_verified" not in {row[1] for row in db.execute("PRAGMA table_info(agents)")}:
@@ -347,7 +382,7 @@ class BusStore:
     def register(self, provider: str, label: str = "", capabilities: list[str] | None = None,
                  mode: str = "external", role: str = "", native_session_id: str | None = None,
                  native_address: str | None = None) -> tuple[dict[str, Any], str]:
-        if provider not in PROVIDERS or mode not in {"external", "managed", "managed_new", "managed_resume", "external_attached", "native_attached"}:
+        if provider not in PROVIDERS or mode not in {"external", "managed", "managed_new", "managed_resume", "external_attached", "native_attached", "wrapped_app"}:
             raise BusError("Unsupported provider or mode")
         if not isinstance(label, str) or len(label) > 160 or not isinstance(role, str) or len(role) > 80:
             raise BusError("Invalid label")
@@ -819,6 +854,19 @@ class BusStore:
         with self.connection() as db:
             db.execute("UPDATE config SET value=? WHERE key='paused'", ("true" if value else "false",))
 
+    def agent_roots_enabled(self) -> bool:
+        with self.connection() as db:
+            row = db.execute("SELECT value FROM config WHERE key='agent_roots'").fetchone()
+            return bool(row and row[0] == "true")
+
+    def set_agent_roots(self, enabled: bool) -> bool:
+        if not isinstance(enabled, bool):
+            raise BusError("Agent roots setting must be boolean")
+        with self.connection() as db:
+            db.execute("INSERT OR REPLACE INTO config (key,value) VALUES ('agent_roots',?)",
+                       ("true" if enabled else "false",))
+        return enabled
+
     @staticmethod
     def _event(row: sqlite3.Row) -> dict[str, Any]:
         event = dict(row)
@@ -846,9 +894,82 @@ class BusStore:
         with self.connection() as db:
             return self._insert_event(db, kind, sender, recipient, body, root_id, metadata)
 
+    @staticmethod
+    def _direct_sender_error(db, sender, now):
+        from hosted_runtime import is_hosted
+        if db.execute("SELECT value FROM config WHERE key='paused'").fetchone()[0] == "true":
+            return "Workspace is paused"
+        if sender is None:
+            return None  # Operator
+        if is_hosted(dict(sender)):
+            return "Hosted sessions require the owned peer route"
+        if sender["state"] not in {"idle", "running", "awaiting_native_reply"}:
+            return "Sender is not accepting direct prompts"
+        if sender["active_root"]:
+            root = db.execute("SELECT deadline FROM roots WHERE id=?", (sender["active_root"],)).fetchone()
+            if root is None or root["deadline"] <= now:
+                return "Task root expired"
+        elif not db.execute("SELECT 1 FROM config WHERE key='agent_roots' AND value='true'").fetchone():
+            return "Agent tasks require an active human root; ask the user to start work"
+        return None
+
+    def _direct_target_error(self, db, actor, target):
+        from hosted_runtime import is_hosted
+        if target["id"] == actor:
+            return "Choose a peer to receive the direct prompt"
+        if is_hosted(dict(target)):
+            return "Hosted sessions require the owned peer route"
+        if target["mode"] == "wrapped_app":
+            if not db.execute("SELECT 1 FROM wrapped_sessions WHERE agent_id=? AND expires_at>?",
+                              (target["id"], time.time())).fetchone():
+                return "Wrapped app is disconnected"
+        elif (target["provider"] not in {"codex", "claude", "antigravity"}
+                or target["mode"] not in {"managed", "managed_new", "managed_resume", "native_attached"}
+                or (target["mode"] in {"native_attached", "managed_resume"} and not target["native_session_id"])):
+            return "Target has no direct native session or managed process route"
+        if target["state"] not in {"idle", "running", "awaiting_native_reply"}:
+            return "Target is not accepting direct prompts"
+        if target["mode"] == "native_attached" and target["provider"] == "codex":
+            auto = self._auto_flags(db)
+            if not auto["active"] or auto["codex_delivery"] != "native_queue" or not self._auto_codex_attested(db, target):
+                return "Target lacks an active attested Codex queue"
+        return None
+
+    def direct_prompt_targets(self, actor: str) -> set[str]:
+        with self.connection() as db:
+            db.execute("BEGIN")
+            sender = None if actor == "user" else db.execute("SELECT * FROM agents WHERE id=?", (actor,)).fetchone()
+            if (sender is None and actor != "user") or self._direct_sender_error(db, sender, time.time()):
+                return set()
+            return {row["id"] for row in db.execute("SELECT * FROM agents") if not self._direct_target_error(db, actor, row)}
+
+    def direct_prompt(self, actor: str, target: str, body: str, request_id: str, *, wrapped_lease=None) -> dict[str, Any]:
+        if not isinstance(request_id, str) or not re.fullmatch(r"[a-zA-Z0-9._:-]{1,128}", request_id):
+            raise BusError("request_id must contain 1 to 128 letters, digits, or ._:-")
+        return self.send(actor, target, body, "task", _direct_request=request_id, wrapped_lease=wrapped_lease)
+
+    def prompt_receipt(self, actor: str, job_id: str) -> dict[str, Any]:
+        if not isinstance(job_id, str) or not job_id:
+            raise BusError("A job ID is required")
+        with self.connection() as db:
+            return self._prompt_receipt(db, actor, job_id)
+
+    @staticmethod
+    def _prompt_receipt(db: sqlite3.Connection, actor: str, job_id: str) -> dict[str, Any]:
+        row = db.execute("""
+            SELECT p.request_id,j.id AS job_id,j.event_id,j.agent_id AS target,j.root_id,
+                   active.state,r.body AS result,active.error
+            FROM direct_prompts p JOIN jobs j ON j.id=p.job_id
+            JOIN jobs active ON active.id=COALESCE(p.current_job_id,p.job_id) LEFT JOIN events r ON r.id=p.result_event_id
+            WHERE j.id=? AND (?='user' OR p.sender=? OR j.agent_id=?)
+        """, (job_id, actor, actor, actor)).fetchone()
+        if row is None:
+            raise BusError("Direct prompt receipt not found", 404)
+        return dict(row)
+
     def send(self, actor: str, to: str, body: str, kind: str = "message", *, budget: int = 24,
              lifetime: float = 3600, native_origin: str | None = None,
-             in_reply_to: str | None = None) -> dict[str, Any]:
+             in_reply_to: str | None = None, _direct_request: str | None = None, wrapped_lease=None) -> dict[str, Any]:
         if kind not in KINDS or not isinstance(body, str) or not body.strip() or len(body.encode("utf-8")) > MAX_BODY:
             raise BusError("Invalid message kind or body (maximum 64 KiB)")
         if not isinstance(to, str):
@@ -862,6 +983,24 @@ class BusStore:
             sender = None if actor == "user" else db.execute("SELECT * FROM agents WHERE id=?", (actor,)).fetchone()
             if actor != "user" and sender is None:
                 raise BusError("Unknown sender", 401)
+            if wrapped_lease is not None:
+                from wrapped_app import require_lease
+                require_lease(db, actor, wrapped_lease)
+            if _direct_request is not None:
+                prior = db.execute("""
+                    SELECT j.id,j.agent_id,e.body FROM direct_prompts p JOIN jobs j ON j.id=p.job_id
+                    JOIN events e ON e.id=j.event_id WHERE p.sender=? AND p.request_id=?
+                """, (actor, _direct_request)).fetchone()
+                if prior:
+                    if prior["agent_id"] != to or prior["body"] != body:
+                        raise BusError("request_id was already used with different prompt content or target", 409)
+                    return self._prompt_receipt(db, actor, prior["id"])
+                target = db.execute("SELECT * FROM agents WHERE id=?", (to,)).fetchone()
+                if target is None:
+                    raise BusError("Direct prompt requires an exact registered agent ID", 404)
+                reason = self._direct_sender_error(db, sender, now) or self._direct_target_error(db, actor, target)
+                if reason:
+                    raise BusError(reason, 409)
             if native_origin:
                 if actor != "user":
                     raise BusError("Native human inputs need operator authentication", 403)
@@ -871,17 +1010,22 @@ class BusStore:
                 if db.execute("SELECT 1 FROM jobs WHERE agent_id=? AND state IN ('running','awaiting_native_reply')", (native_origin,)).fetchone():
                     raise BusError("This native session already has an active correlated turn", 409)
             if to == "all":
-                recipients = db.execute("SELECT id FROM agents WHERE id<>?", (actor,)).fetchall()
+                recipients = db.execute("SELECT id FROM agents WHERE id<>? AND mode!='wrapped_app'", (actor,)).fetchall()
             elif to == "user":
                 recipients = []
             else:
-                recipients = db.execute("SELECT id FROM agents WHERE id=? OR provider=?", (to, to)).fetchall()
+                recipients = db.execute("SELECT id,mode FROM agents WHERE id=? OR provider=?", (to, to)).fetchall()
                 if not recipients:
                     raise BusError("Recipient is not registered", 404)
                 if len(recipients) > 1:
                     raise BusError("Provider matches multiple roles; use the exact agent ID", 409)
+                if recipients[0]["mode"] == "wrapped_app" and _direct_request is None and kind in WAKE_KINDS:
+                    raise BusError("Address a connected app through an exact direct prompt", 409)
             reply_metadata: dict[str, Any] = {}
+            if _direct_request is not None:
+                reply_metadata["direct_prompt"] = True
             replied = None
+            continuing_prompt = None
             if in_reply_to:
                 replied = db.execute("SELECT * FROM events WHERE id=?", (in_reply_to,)).fetchone()
                 if replied is None:
@@ -890,11 +1034,38 @@ class BusStore:
             if actor == "user":
                 if kind in WAKE_KINDS:
                     waiting_reply = json.loads(replied["metadata"]).get("waiting_job_id") if replied is not None else None
+                    if replied is not None and kind == "answer" and replied["kind"] == "question":
+                        if replied["recipient"] != "user" or to != replied["sender"]:
+                            raise BusError("A human answer must target the exact agent that asked the question", 409)
+                        previous = db.execute("""
+                            SELECT * FROM events WHERE sender='user' AND kind='answer'
+                            AND json_extract(metadata,'$.in_reply_to')=? ORDER BY seq LIMIT 1
+                        """, (in_reply_to,)).fetchone()
+                        if previous:
+                            if previous["recipient"] != to or previous["body"] != body:
+                                raise BusError("This question already received a different human answer", 409)
+                            previous_jobs = db.execute("SELECT id,agent_id,state FROM jobs WHERE event_id=?", (previous["id"],))
+                            return {"event": self._event(previous), "jobs": [dict(row) for row in previous_jobs],
+                                    "root_id": previous["root_id"]}
+                        owner = db.execute("SELECT state FROM agents WHERE id=?", (to,)).fetchone()
+                        if owner["state"] in {"paused", "stopped"} or db.execute("SELECT value FROM config WHERE key='paused'").fetchone()[0] == "true":
+                            raise BusError("Human control paused or stopped this question", 409)
                     if waiting_reply and replied is not None:
                         waiting = db.execute("SELECT * FROM jobs WHERE id=?", (waiting_reply,)).fetchone()
                         owner = db.execute("SELECT * FROM agents WHERE id=?", (replied["sender"],)).fetchone()
                         if len(recipients) != 1 or recipients[0]["id"] != replied["sender"] or waiting is None or waiting["state"] != "waiting_user" or waiting["agent_id"] != replied["sender"] or owner is None or owner["active_root"] != waiting["root_id"]:
                             raise BusError("Human answer does not match a currently waiting native question", 409)
+                        requester = db.execute("""
+                            SELECT COALESCE(json_extract(metadata,'$.original_requester'),
+                                            json_extract(metadata,'$.direct_prompt_sender'),sender)
+                            FROM events WHERE id=?
+                        """, (waiting["event_id"],)).fetchone()
+                        reply_metadata["original_requester"] = requester[0]
+                        continuing_prompt = db.execute("""
+                            SELECT sender,job_id FROM direct_prompts WHERE current_job_id=? OR (current_job_id IS NULL AND job_id=?)
+                        """, (waiting_reply, waiting_reply)).fetchone()
+                        if continuing_prompt:
+                            reply_metadata.update(direct_prompt=True, direct_prompt_sender=continuing_prompt["sender"])
                     for recipient in recipients:
                         waiting = db.execute("SELECT id FROM jobs WHERE agent_id=? AND state='waiting_user'", (recipient["id"],)).fetchall()
                         if waiting and in_reply_to and not waiting_reply:
@@ -913,13 +1084,26 @@ class BusStore:
                     raise BusError("Unknown sender", 401)
                 root_id = sender["active_root"]
                 if kind in WAKE_KINDS and to != "user" and not root_id:
-                    raise BusError("Agent tasks require an active human root; ask the user to start work", 409)
+                    # The operator may enable independent bounded roots for registered agents.
+                    agent_roots = db.execute("SELECT value FROM config WHERE key='agent_roots'").fetchone()
+                    paused = db.execute("SELECT value FROM config WHERE key='paused'").fetchone()
+                    if (agent_roots is None or agent_roots[0] != "true" or (paused and paused[0] == "true")
+                            or sender["state"] not in {"idle", "running", "awaiting_native_reply"}):
+                        raise BusError("Agent tasks require an active human root; ask the user to start work", 409)
+                    root_id = _id()
+                    db.execute("INSERT INTO roots (id,human_event_id,budget,deadline,created_at) VALUES (?,?,?,?,?)",
+                               (root_id, event_id, min(budget, 24), now + lifetime, now))
+                    reply_metadata["agent_root"] = True
                 if root_id:
                     root = db.execute("SELECT * FROM roots WHERE id=?", (root_id,)).fetchone()
                     if root is None or (root["deadline"] <= now and kind in WAKE_KINDS):
                         raise BusError("Human root expired; ask the user for a new instruction", 409)
-            if actor != "user" and to == "user" and kind == "question" and sender is not None and sender["mode"] in {"external_attached", "native_attached"} and root_id:
-                waiting = db.execute("SELECT * FROM jobs WHERE agent_id=? AND root_id=? AND state IN ('running','awaiting_native_reply','waiting_user')", (actor, root_id)).fetchone()
+            if actor != "user" and to == "user" and kind == "question" and sender is not None and root_id:
+                waiting = db.execute("""
+                    SELECT j.* FROM jobs j JOIN events e ON e.id=j.event_id WHERE j.agent_id=? AND j.root_id=?
+                    AND j.state IN ('running','awaiting_native_reply','waiting_user')
+                    AND (? IN ('external_attached','native_attached') OR json_extract(e.metadata,'$.direct_prompt')=1)
+                """, (actor, root_id, sender["mode"])).fetchone()
                 if waiting is not None and sender["state"] in {"running", "awaiting_native_reply", "waiting_for_user"}:
                     db.execute("UPDATE jobs SET state='waiting_user',finished_at=? WHERE id=?", (now, waiting["id"]))
                     db.execute("UPDATE agents SET state='waiting_for_user',updated_at=? WHERE id=?", (now, actor))
@@ -940,6 +1124,12 @@ class BusStore:
                         db.execute("UPDATE roots SET used=used+1 WHERE id=?", (root_id,))
                         db.execute("UPDATE agents SET state='awaiting_native_reply',active_root=?,updated_at=? WHERE id=?", (root_id, now, native_origin))
                     jobs.append({"id": job_id, "agent_id": recipient["id"], "state": state})
+            if continuing_prompt:
+                db.execute("UPDATE direct_prompts SET current_job_id=? WHERE job_id=?", (jobs[0]["id"], continuing_prompt["job_id"]))
+            if _direct_request is not None:
+                db.execute("INSERT INTO direct_prompts (sender,request_id,job_id) VALUES (?,?,?)",
+                           (actor, _direct_request, jobs[0]["id"]))
+                return self._prompt_receipt(db, actor, jobs[0]["id"])
         result = {"event": event, "jobs": jobs, "root_id": root_id}
         if native_origin:
             result["origin_job_id"] = next(job["id"] for job in jobs if job["agent_id"] == native_origin)
@@ -962,9 +1152,19 @@ class BusStore:
         with self.connection() as db:
             return [dict(row) for row in db.execute("SELECT j.id,j.event_id,j.agent_id,j.root_id,j.state,j.created_at,j.started_at,j.finished_at,j.error,r.deadline AS root_deadline FROM jobs j JOIN roots r ON r.id=j.root_id WHERE j.state IN ('running','awaiting_native_reply') ORDER BY j.created_at")]
 
-    def claim(self, agent_id: str) -> dict[str, Any] | None:
+    def claim(self, agent_id: str, *, expected=None, wrapped_lease: str | None = None) -> dict[str, Any] | None:
+        # An owned caller may hold its outer authority writers and select one
+        # exact candidate. The validator only rechecks that caller's Bus read set;
+        # it must not acquire another writer or perform external I/O.
+        if expected is not None and not expected.get("job_id"):
+            return None
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
+            if expected is not None and not expected["validate"](db):
+                return None
+            if wrapped_lease is not None:
+                from wrapped_app import require_lease
+                require_lease(db, agent_id, wrapped_lease, renew=True)
             if db.execute("SELECT value FROM config WHERE key='paused'").fetchone()[0] == "true":
                 return None
             agent = db.execute("SELECT * FROM agents WHERE id=?", (agent_id,)).fetchone()
@@ -977,7 +1177,10 @@ class BusStore:
             if db.execute("SELECT 1 FROM jobs WHERE agent_id=? AND state IN ('running','awaiting_native_reply','waiting_user')", (agent_id,)).fetchone():
                 return None
             while True:
-                job = db.execute("SELECT * FROM jobs WHERE agent_id=? AND state='queued' ORDER BY priority DESC,created_at,id LIMIT 1", (agent_id,)).fetchone()
+                job = (db.execute("SELECT * FROM jobs WHERE agent_id=? AND id=? AND state=?",
+                                  (agent_id, expected["job_id"], expected["state"])).fetchone()
+                       if expected is not None else
+                       db.execute("SELECT * FROM jobs WHERE agent_id=? AND state='queued' ORDER BY priority DESC,created_at,id LIMIT 1", (agent_id,)).fetchone())
                 if job is None:
                     return None
                 root = db.execute("SELECT * FROM roots WHERE id=?", (job["root_id"],)).fetchone()
@@ -985,6 +1188,8 @@ class BusStore:
                     reason = "Human root automatic-turn budget exhausted or deadline expired"
                     db.execute("UPDATE jobs SET state='needs_human',error=?,finished_at=? WHERE id=?", (reason, time.time(), job["id"]))
                     self._insert_event(db, "notice", "system", "user", reason, job["root_id"], {"job_id": job["id"], "agent_id": agent_id})
+                    if expected is not None:
+                        return None
                     continue
                 now = time.time()
                 db.execute("UPDATE roots SET used=used+1 WHERE id=?", (root["id"],))
@@ -998,12 +1203,24 @@ class BusStore:
 
     def finish(self, job_id: str, state: str, *, text: str = "", error: str | None = None,
                native_session_id: str | None = None,
-               expected_native: tuple[str, str, str] | None = None) -> None:
+               expected_native: tuple[str, str, str] | None = None, wrapped_lease: str | None = None) -> str:
         if state not in {"completed", "failed", "interrupted", "needs_human"}:
             raise BusError("Invalid job terminal state")
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
+            if wrapped_lease is not None:
+                from wrapped_app import require_lease
+                require_lease(db, expected_native[0], wrapped_lease, renew=True)
             job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if (not expected_native and job is not None and job["state"] in {"waiting_user", "input_received"}
+                    and db.execute("""
+                        SELECT 1 FROM events e JOIN agents a ON a.id=?
+                        WHERE e.id=? AND json_extract(e.metadata,'$.direct_prompt')=1
+                        AND a.mode IN ('managed','managed_new','managed_resume')
+                    """, (job["agent_id"], job["event_id"])).fetchone()):
+                # The worker may finish its question turn before or after the human replies.
+                # Its output cannot complete or clear the continuation reserved for the answer.
+                return job["state"]
             if job is None or job["state"] not in {"running", "awaiting_native_reply"}:
                 raise BusError("Job is not running", 409)
             if expected_native:
@@ -1013,6 +1230,11 @@ class BusStore:
                     raise BusError("Native result no longer owns this active input", 409)
                 if owner["state"] in {"paused", "stopped"} or db.execute("SELECT value FROM config WHERE key='paused'").fetchone()[0] == "true":
                     raise BusError("Human control paused or stopped this native input", 409)
+            if state == "completed" and not text[:MAX_BODY].strip():
+                if db.execute("SELECT 1 FROM direct_prompts WHERE job_id=? OR current_job_id=?", (job_id, job_id)).fetchone():
+                    state, text, error = "needs_human", "", "Direct prompt ended without a final answer"
+                elif expected_native and not text:
+                    raise BusError("Native result must contain 1 byte to 64 KiB of text")
             now = time.time()
             db.execute("UPDATE jobs SET state=?,finished_at=?,error=? WHERE id=?", (state, now, error, job_id))
             current = db.execute("SELECT state FROM agents WHERE id=?", (job["agent_id"],)).fetchone()[0]
@@ -1022,10 +1244,14 @@ class BusStore:
             if expected_native and state == "completed":
                 db.execute("UPDATE agents SET channel_verified=1 WHERE id=?", (job["agent_id"],))
             if text:
-                self._insert_event(db, "result", job["agent_id"], "user", text[:MAX_BODY], job["root_id"], {"job_id": job_id, "state": state})
+                result = self._insert_event(db, "result", job["agent_id"], "user", text[:MAX_BODY], job["root_id"], {"job_id": job_id, "state": state})
+                if state == "completed":
+                    db.execute("UPDATE direct_prompts SET result_event_id=? WHERE job_id=? OR current_job_id=?",
+                               (result["id"], job_id, job_id))
             if error:
                 self._insert_event(db, "notice", "system", "user", error, job["root_id"], {"job_id": job_id, "agent_id": job["agent_id"], "state": state})
         self._manifest(job["agent_id"])
+        return state
 
     def await_native(self, job_id: str, receipt: str, bridge_session_id: str | None = None) -> None:
         with self.connection() as db:
@@ -1060,7 +1286,7 @@ class BusStore:
         agent = self.agent(actor)
         if not native_session_id or native_session_id != agent["native_session_id"] or agent["mode"] not in {"external_attached", "native_attached"}:
             raise BusError("Native result must match the authenticated attached conversation", 403)
-        if not isinstance(text, str) or not text or len(text.encode("utf-8")) > MAX_BODY:
+        if not isinstance(text, str) or (not text and not (job_id and event_id)) or len(text.encode("utf-8")) > MAX_BODY:
             raise BusError("Native result must contain 1 byte to 64 KiB of text")
         if not (job_id and event_id):
             result = self.send(actor, "all", text, "result")
@@ -1077,9 +1303,12 @@ class BusStore:
             job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
         if job is None or job["agent_id"] != actor or job["event_id"] != event_id or job["root_id"] != agent["active_root"] or job["state"] != "awaiting_native_reply":
             raise BusError("Native result correlation does not match an active owned input", 409)
-        self.finish(job_id, "completed", text=text, native_session_id=native_session_id,
-                    expected_native=(actor, event_id, native_session_id))
-        return {"completed": True, "job_id": job_id, "event_id": event_id, "root_id": job["root_id"]}
+        state = self.finish(job_id, "completed", text=text, native_session_id=native_session_id,
+                            expected_native=(actor, event_id, native_session_id))
+        result = {"completed": state == "completed", "job_id": job_id, "event_id": event_id, "root_id": job["root_id"]}
+        if state == "needs_human":
+            result["needs_human"] = True
+        return result
 
     def recover(self) -> int:
         """Never replay an uncertain turn that may already have side effects."""
@@ -1159,7 +1388,7 @@ class BusStore:
         return filename
 
     def publish(self, actor: str, *, source: str | None = None, text: str | None = None,
-                filename: str | None = None, _copy_id: str | None = None) -> dict[str, Any]:
+                filename: str | None = None, _copy_id: str | None = None, wrapped_lease=None) -> dict[str, Any]:
         if actor == "user":
             raise BusError("Publish using an agent capability", 403)
         agent = self.agent(actor)
@@ -1208,6 +1437,14 @@ class BusStore:
                       "relative_path": target.relative_to(self.workspace).as_posix(), "sha256": digest,
                       "size": target.stat().st_size, "created_at": time.time(), "root_id": agent["active_root"]}
             with self.connection() as db:
+                if wrapped_lease is not None:
+                    from wrapped_app import require_lease
+                    db.execute("BEGIN IMMEDIATE")
+                    require_lease(db, actor, wrapped_lease)
+                    owner = db.execute("SELECT state,active_root FROM agents WHERE id=?", (actor,)).fetchone()
+                    if (owner["state"] != "running" or owner["active_root"] != agent["active_root"]
+                            or db.execute("SELECT value FROM config WHERE key='paused'").fetchone()[0] == "true"):
+                        raise BusError("App work is paused or no longer owned", 409)
                 db.execute("INSERT INTO artifacts VALUES (?,?,?,?,?,?,?,?)", tuple(record.values()))
                 metadata: dict[str, Any] = {"artifact": record}
                 if _copy_id:
@@ -1227,9 +1464,10 @@ class BusStore:
         with self.connection() as db:
             return [dict(row) for row in db.execute("SELECT * FROM artifacts ORDER BY created_at DESC LIMIT 200")]
 
-    def artifact_file(self, artifact_id: str) -> tuple[dict[str, Any], Path]:
+    def artifact_file(self, artifact_id: str, *, owner: str | None = None) -> tuple[dict[str, Any], Path]:
         with self.connection() as db:
-            row = db.execute("SELECT * FROM artifacts WHERE id=?", (artifact_id,)).fetchone()
+            row = db.execute("SELECT * FROM artifacts WHERE id=? AND (? IS NULL OR owner=?)",
+                             (artifact_id, owner, owner)).fetchone()
         if row is None:
             raise BusError("Unknown exported artifact", 404)
         record = dict(row)

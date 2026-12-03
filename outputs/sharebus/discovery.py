@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import subprocess
 
@@ -32,6 +33,17 @@ def resolve_executable(provider: str) -> str | None:
         directory = local / "OpenAI/Codex/bin"
         if directory.is_dir():
             candidates.extend(sorted(directory.glob("*/codex.exe"), key=lambda path: path.stat().st_mtime, reverse=True))
+        if os.name == "nt":
+            arch = {"amd64": ("x64", "x86_64"), "x86_64": ("x64", "x86_64"),
+                    "arm64": ("arm64", "aarch64"), "aarch64": ("arm64", "aarch64")}.get(platform.machine().lower())
+            if arch:
+                suffix, triple = arch
+                npm = Path(os.environ.get("APPDATA", str(home / "AppData/Roaming"))) / "npm" / "node_modules" / "@openai"
+                codex = npm / "codex"
+                binary = Path("vendor", triple + "-pc-windows-msvc", "bin", "codex.exe")
+                package = "codex-win32-" + suffix
+                # The official npm launcher resolves its optional platform package, then its own vendor/ fallback.
+                candidates.extend((codex / "node_modules" / "@openai" / package / binary, npm / package / binary, codex / binary))
     elif provider == "claude":
         candidates.append(home / ".local/bin/claude.exe")
     elif provider == "antigravity":

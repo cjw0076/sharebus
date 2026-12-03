@@ -1,5 +1,13 @@
 # Public source, licenses and privacy
 
+## December desktop preview
+
+The 0.2.0a1 Python distribution preserves the standalone project's MIT license, the OFL font, its original SVG character artwork and the existing Happy Coder and agmsg notices. The console uses A2UI v0.9.1 messages. Orca, Harness², AIOS and ui-taste informed behavior and design decisions. Their runtime code and screenshot libraries are not included. The native desktop archive's component notices ship in the archive.
+
+The standalone worker keeps the subscription-only adapter and the separate Claude delivery proxy. The Avalokita hosted service and its unpublished changes are outside this distribution. The finite release manifest identifies the exact portable source, kept in the published repository, used to build a wheel.
+
+## Prior source collection
+
 Status date: 2026-10-27. The development alpha source has been collected into finite candidates. Source distributions and wheels were built; selected source and archive privacy/license checks passed. An installed R2 wheel passed CLI help, GUI-command help and disabled-room status before its MCP probe timed out at 45 seconds. A private Windows portable ZIP was also built. These results do not complete packaged-app acceptance; development source publication is assessed separately.
 
 ## Selection

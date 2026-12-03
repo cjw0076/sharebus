@@ -50,6 +50,21 @@ async def invoke(session, name: str, arguments: dict | None = None, *, meta: dic
 
 
 class MCPTests(unittest.IsolatedAsyncioTestCase):
+    async def test_direct_prompt_tool_retries_and_reads_its_receipt(self):
+        target, _ = self.server.store.register("claude", "Worker", mode="managed_new")
+        self.server.native_enabled = True
+        self.server.store.set_agent_roots(True)
+        async with connection(self.root) as session:
+            sender = await invoke(session, "sharebus_join", {"label": "Sender"})
+            identity = {"session_token": sender["session_token"]}
+            payload = {**identity, "target": target["id"], "body": "첫 문장\n두 번째 문장", "request_id": "mcp-turn-1"}
+            first = await invoke(session, "sharebus_prompt", payload)
+            retry = await invoke(session, "sharebus_prompt", payload)
+            self.assertEqual(retry["job_id"], first["job_id"])
+            receipt = await invoke(session, "sharebus_prompt_receipt", {**identity, "job_id": first["job_id"]})
+            self.assertEqual((receipt["target"], receipt["state"]), (target["id"], "queued"))
+            self.assertEqual(len(self.server.store.jobs()), 1)
+
     async def asyncSetUp(self):
         asyncio.get_running_loop().set_debug(False)
 

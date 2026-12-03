@@ -34,7 +34,10 @@ def record(value):
     with input_path.open('a') as f: f.write(json.dumps(value)+'\n')
 def completed(text, denied=False, failed=False):
     if provider == 'codex':
-        emit({'method':'item/completed','params':{'threadId':session,'turnId':str(turn),'item':{'id':'answer','type':'agentMessage','text':text}}})
+        if prompt in ('public result','commentary only'):
+            emit({'method':'item/completed','params':{'threadId':session,'turnId':str(turn),'item':{'id':'progress','type':'agentMessage','phase':'commentary','text':'PRIVATE_PROGRESS'}}})
+        if prompt != 'commentary only':
+            emit({'method':'item/completed','params':{'threadId':session,'turnId':str(turn),'item':{'id':'answer','type':'agentMessage','phase':'final_answer' if prompt=='public result' else None,'text':text}}})
         emit({'method':'turn/completed','params':{'threadId':session,'turn':{'id':str(turn),'status':'failed' if failed else 'completed'}}})
     elif provider == 'claude':
         emit({'type':'assistant','session_id':session,'message':{'content':[{'type':'thinking','thinking':'PRIVATE_THOUGHT'},{'type':'text','text':text}]}})
@@ -220,6 +223,26 @@ def test_codex_missing_resume_never_creates_fallback_thread(wire):
     messages = [json.loads(line) for line in inputs.read_text().splitlines()]
     assert [item.get("method") for item in messages] == ["initialize", "initialized", "thread/resume"]
     assert adapter.pid is None
+
+
+def test_direct_prompt_requires_final_even_if_native_turn_completes_after_commentary(wire, tmp_path):
+    from store import BusStore
+
+    make, _ = wire
+    store = BusStore(tmp_path)
+    target = store.register("codex", mode="managed_new")[0]["id"]
+    receipt = store.direct_prompt("user", target, "commentary only", "commentary")
+    job = store.claim(target)
+    adapter = make("codex")
+    try:
+        reply = adapter.turn(job["event"]["body"])
+        assert reply.success and reply.text == ""
+        store.finish(job["id"], "completed", text=reply.text)
+        result = store.prompt_receipt("user", receipt["job_id"])
+        assert result["state"] == "needs_human" and result["result"] is None
+        assert "without a final answer" in result["error"]
+    finally:
+        adapter.close()
 
 
 def test_codex_startup_has_configurable_deadline_and_closes_timed_out_transport(wire, monkeypatch):

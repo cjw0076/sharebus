@@ -1,4 +1,10 @@
-# Support and evidence
+# ShareBus support and evidence
+
+Windows 0.2 packages support the owned desktop shell, standalone coordination, cooperative apps and session inspection. The table below preserves earlier 0.1 source evidence. The versioned release and README describe the current test scope.
+
+[Windows 0.2.0-alpha.1](https://github.com/cjw0076/sharebus/releases/tag/v0.2.0-alpha.1)
+
+## 0.1 archive
 
 Status date: 2026-10-28. Version `0.1.0a1` is public **development alpha source**, first published at commit `c38c2a08a62adbe3f9358cd486ade21e0e56b566`. No tag, GitHub release or end-user installer has been published. The dedicated native support guide is not implemented.
 

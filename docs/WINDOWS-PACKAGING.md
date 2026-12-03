@@ -1,4 +1,10 @@
-# Windows portable bundle and backend contract
+# Windows packaging
+
+For 0.2, the portable distribution uses a WinForms/WebView2 window and embedded Python. See packaging/windows/build_desktop.py for the current builder, packaging/windows/runtime-lock.json for pinned dependencies, and README.md for installation. The build notes below apply to the earlier 0.1 prototype.
+
+[Windows 0.2.0-alpha.1](https://github.com/cjw0076/sharebus/releases/tag/v0.2.0-alpha.1)
+
+## 0.1 archive
 
 Target version: `0.1.0a1`, GitHub tag `v0.1.0-alpha.1`. This is a local packaging candidate until the final source, built archive and fresh-profile GUI behavior pass independent review.
 

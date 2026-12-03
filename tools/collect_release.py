@@ -11,9 +11,9 @@ import stat
 
 ROOT = Path(__file__).resolve().parents[1]
 CORE_PINS = {
-    "daemon.py": "3325cc8d22a3b7e86aafd1e3d0e5007e881171aa33f20b6e2f1f6131da351191",
-    "supervisor.py": "c7749a3a025e652ecb9ba3b1a6a8d7b83b819eeefd3b830eef14900148735f4e",
-    "store.py": "0d5af21f824074cbf9a797ee98db77bb58c5edc7bafd8de0b5310d29964c5f30",
+    "daemon.py": "63c7994e051cf7d1798e71e7558aeeda327538d72fe8aebe9d632d9afecdffa2",
+    "supervisor.py": "534014625839013f44239f7a2a1e8ff5529a333824a60f447f32885dd3a4ed49",
+    "store.py": "9736401ba4f27def25b073234de641069e9fdd2f1f891b8008244e10175eede0",
     "hosted_runtime.py": "7aec171974369e0e164cd11733fe8b733624723b37f3e4fb0df0ea2fc49e3211",
 }
 FORBIDDEN_PARTS = {".sharebus", ".omc", ".git", "private", "credentials", "evidence", "__pycache__"}

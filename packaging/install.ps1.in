@@ -1,0 +1,167 @@
+param(
+    [ValidateSet('install', 'open', 'uninstall')][string]$Action = 'install',
+    [string]$InstallRoot = (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs\ShareBus'),
+    [string]$Archive,
+    [string]$Workspace,
+    [switch]$NoShortcut
+)
+$ErrorActionPreference = 'Stop'
+# Node can inherit a PowerShell 7 PSModulePath when it launches Windows PowerShell.
+Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1')
+Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Management\Microsoft.PowerShell.Management.psd1')
+$release = '0.2.0-alpha.1'
+$asset = "sharebus-desktop-$release-win-x64.zip"
+$zipHash = '@ZIP_SHA256@'
+$exeHash = '@EXE_SHA256@'
+$listHash = '@LIST_SHA256@'
+$base = [IO.Path]::GetFullPath($InstallRoot)
+if ($base.Length -gt [IO.Path]::GetPathRoot($base).Length) { $base = $base.TrimEnd('\', '/') }
+$target = [IO.Path]::Combine($base, $release)
+$exe = Join-Path $target 'ShareBus.exe'
+$fileList = Join-Path $target '.sharebus-install-files'
+$shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'ShareBus.lnk'
+
+function Assert-RegularPath([string]$Path) {
+    $current = [IO.Path]::GetFullPath($Path)
+    while ($current) {
+        $item = Get-Item -LiteralPath $current -Force -ErrorAction SilentlyContinue
+        if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Refusing a linked installation path: $current"
+        }
+        $current = [IO.Path]::GetDirectoryName($current)
+    }
+}
+
+function Assert-Hash([string]$Path, [string]$Expected) {
+    if (-not [IO.File]::Exists($Path) -or (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ne $Expected) {
+        throw "ShareBus verification failed: $Path"
+    }
+}
+
+function Set-ShareBusShortcut([bool]$Remove) {
+    if ($NoShortcut) { return }
+    $shell = New-Object -ComObject WScript.Shell
+    $link = $shell.CreateShortcut($shortcut)
+    if (Test-Path -LiteralPath $shortcut) {
+        if ($Remove) {
+            if ($link.TargetPath -eq $exe) { Remove-Item -LiteralPath $shortcut }
+            return
+        }
+        if ($link.TargetPath -ne $exe) {
+            $old = [IO.Path]::GetDirectoryName($link.TargetPath)
+            if (-not $old -or [IO.Path]::GetFileName($link.TargetPath) -ne 'ShareBus.exe' -or
+                [IO.Path]::GetDirectoryName($old) -ne $base -or
+                -not [IO.File]::Exists([IO.Path]::Combine($old, '.sharebus-install-files'))) {
+                throw "Another application owns the shortcut: $shortcut"
+            }
+        }
+    }
+    if (-not $Remove) {
+        $link.TargetPath = $exe
+        $link.WorkingDirectory = $target
+        $link.IconLocation = "$exe,0"
+        $link.Save()
+    }
+}
+
+if ([Environment]::OSVersion.Platform -ne 'Win32NT' -or -not [Environment]::Is64BitOperatingSystem) {
+    throw 'ShareBus Desktop requires 64-bit Windows.'
+}
+Assert-RegularPath $target
+if ($Action -eq 'open') {
+    Assert-Hash $fileList $listHash
+    Assert-RegularPath $exe
+    Assert-Hash $exe $exeHash
+    if ($Workspace) {
+        $room = (Get-Item -LiteralPath $Workspace -ErrorAction Stop)
+        if (-not $room.PSIsContainer -or $room.PSProvider.Name -ne 'FileSystem') { throw 'Workspace must be a directory.' }
+        # A trailing backslash before a Windows closing quote must be escaped.
+        $arg = '--workspace "' + ($room.FullName -replace '(\\+)$', '$1$1') + '"'
+        Start-Process -FilePath $exe -ArgumentList $arg
+    } else {
+        Start-Process -FilePath $exe
+    }
+} elseif ($Action -eq 'uninstall') {
+    if ([IO.Directory]::Exists($target)) {
+        Assert-Hash $fileList $listHash
+        foreach ($name in 'ShareBus', 'python', 'pythonw') {
+            foreach ($process in [Diagnostics.Process]::GetProcessesByName($name)) {
+                try { $imagePath = $process.MainModule.FileName }
+                catch { $imagePath = $null }
+                finally { $process.Dispose() }
+                if ($imagePath -and $imagePath.StartsWith($target + '\', [StringComparison]::OrdinalIgnoreCase)) {
+                    throw 'Close the ShareBus window and stop workspaces using this installation before uninstalling.'
+                }
+            }
+        }
+        $dirs = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($relative in [IO.File]::ReadAllLines($fileList)) {
+            $path = [IO.Path]::GetFullPath([IO.Path]::Combine($target, $relative))
+            if (-not $path.StartsWith($target + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'Invalid installation inventory.' }
+            $parentDir = [IO.Path]::GetDirectoryName($path)
+            while ($parentDir -ne $target -and $dirs.Add($parentDir)) {
+                Assert-RegularPath $parentDir
+                $parentDir = [IO.Path]::GetDirectoryName($parentDir)
+            }
+            $file = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+            if ($file) {
+                if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                    throw "Installed file was replaced: $path"
+                }
+                Remove-Item -LiteralPath $path -Force
+            }
+        }
+        foreach ($dir in ($dirs | Sort-Object Length -Descending)) {
+            if ([IO.Directory]::Exists($dir) -and -not [IO.Directory]::GetFileSystemEntries($dir).Length) {
+                [IO.Directory]::Delete($dir)
+            }
+        }
+        Remove-Item -LiteralPath $fileList
+        if (-not [IO.Directory]::GetFileSystemEntries($target).Length) { [IO.Directory]::Delete($target) }
+    }
+    Set-ShareBusShortcut $true
+    Write-Output "ShareBus Desktop $release removed."
+} else {
+    if (-not [IO.Directory]::Exists($target)) {
+        [IO.Directory]::CreateDirectory($base) | Out-Null
+        $stage = [IO.Path]::Combine($base, '.sharebus-stage-' + [guid]::NewGuid().ToString('N'))
+        [IO.Directory]::CreateDirectory($stage) | Out-Null
+        try {
+            if ($Archive) {
+                $zip = (Get-Item -LiteralPath $Archive -ErrorAction Stop).FullName
+            } else {
+                $zip = Join-Path $stage $asset
+                $url = "https://github.com/cjw0076/sharebus/releases/download/v$release/$asset"
+                $ProgressPreference = 'SilentlyContinue'
+                Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $zip
+            }
+            Assert-Hash $zip $zipHash
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $bundle = [IO.Compression.ZipFile]::OpenRead($zip)
+            try {
+                $paths = @($bundle.Entries | Where-Object { $_.Name } | ForEach-Object { $_.FullName.Replace('\', '/') })
+            } finally {
+                $bundle.Dispose()
+            }
+            $unpacked = Join-Path $stage 'unpacked'
+            [IO.Compression.ZipFile]::ExtractToDirectory($zip, $unpacked)
+            $inventory = Join-Path $unpacked '.sharebus-install-files'
+            [IO.File]::WriteAllText($inventory, ($paths -join "`n") + "`n", [Text.UTF8Encoding]::new($false))
+            Assert-Hash $inventory $listHash
+            Assert-Hash (Join-Path $unpacked 'ShareBus.exe') $exeHash
+            try { [IO.Directory]::Move($unpacked, $target) }
+            catch { if (-not [IO.Directory]::Exists($target)) { throw } }
+        } finally {
+            # Only this invocation's freshly created and verified staging directory.
+            Assert-RegularPath $stage
+            if ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($stage)) -ne $base -or
+                [IO.Path]::GetFileName($stage) -notmatch '^\.sharebus-stage-[a-f0-9]{32}$') { throw 'Invalid staging path.' }
+            Remove-Item -LiteralPath $stage -Recurse -Force
+        }
+    }
+    Assert-RegularPath $exe
+    Assert-Hash $fileList $listHash
+    Assert-Hash $exe $exeHash
+    Set-ShareBusShortcut $false
+    Write-Output "ShareBus Desktop $release installed at $exe"
+}

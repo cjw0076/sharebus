@@ -14,7 +14,7 @@ launcher = module_from_spec(SPEC)
 SPEC.loader.exec_module(launcher)
 
 
-@pytest.mark.parametrize("arguments", [[], ["gui"], ["--help"], ["--workspace", "a folder/작업실", "auto", "status"]])
+@pytest.mark.parametrize("arguments", [[], ["gui"], ["desktop", "--help"], ["--help"], ["--workspace", "a folder/작업실", "auto", "status"]])
 def test_launcher_passes_literal_arguments_and_exit_status(tmp_path, monkeypatch, arguments):
     runtime = tmp_path / "installed runtime"
     runtime.mkdir()
@@ -24,6 +24,8 @@ def test_launcher_passes_literal_arguments_and_exit_status(tmp_path, monkeypatch
     script.write_text("# Fixture, never executed.\n", encoding="utf-8")
     gui_script = runtime / "launcher.py"
     gui_script.write_text("# GUI fixture, never executed.\n", encoding="utf-8")
+    desktop_script = runtime / "desktop.py"
+    desktop_script.write_text("# Desktop fixture.\n", encoding="utf-8")
     monkeypatch.setattr(launcher, "find_spec", lambda name: SimpleNamespace(origin=str(initializer)))
     calls = []
 
@@ -33,8 +35,8 @@ def test_launcher_passes_literal_arguments_and_exit_status(tmp_path, monkeypatch
 
     monkeypatch.setattr(launcher.subprocess, "run", run)
     assert launcher.main(arguments) == 7
-    expected = gui_script if not arguments or arguments[0] == "gui" else script
-    passed = arguments[1:] if arguments[:1] == ["gui"] else arguments
+    expected = desktop_script if arguments[:1] == ["desktop"] else gui_script if not arguments or arguments[0] == "gui" else script
+    passed = arguments[1:] if arguments[:1] in (["gui"], ["desktop"]) else arguments
     assert calls == [([launcher.sys.executable, "-B", str(expected), *passed], {"check": False})]
 
 

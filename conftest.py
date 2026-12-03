@@ -20,8 +20,10 @@ def canonical_temporary_root():
 @pytest.fixture(autouse=True)
 def standalone_foreign_import_namespace(request):
     if (request.node.path.name != "test_sidecar_registry.py"
-            or getattr(request.node, "originalname", "")
-            != "test_actual_enable_and_product_import_orders_do_not_collide"):
+            or getattr(request.node, "originalname", "") not in {
+                "test_actual_enable_and_product_import_orders_do_not_collide",
+                "test_release_manifest_supports_isolated_import_and_enable",
+            }):
         return
     temporary = request.getfixturevalue("tmp_path")
     monkeypatch = request.getfixturevalue("monkeypatch")

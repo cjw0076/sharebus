@@ -1,0 +1,13 @@
+{
+  "name": "@cjw0076/sharebus",
+  "version": "0.2.0-alpha.1",
+  "description": "Install and open the ShareBus Windows desktop app",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cjw0076/sharebus.git"
+  },
+  "engines": { "node": ">=18" },
+  "bin": { "sharebus-desktop": "./cli.cjs" },
+  "files": ["cli.cjs", "install.ps1", "LICENSE"]
+}

@@ -32,8 +32,6 @@ jobs:
       - name: Standalone units, including synthetic foreign-namespace import checks
         run: >-
           python -m pytest outputs/sharebus/tests tests
-          --deselect=outputs/sharebus/tests/test_sidecar_registry.py::test_development_and_public_allowlists_include_shared_module
-          --deselect=outputs/sharebus/tests/test_sidecar_registry.py::test_public_packaging_filters_support_isolated_import_and_enable
       - name: Build source distribution and wheel
         run: python -m build
       - name: Prepare a local dependency wheelhouse

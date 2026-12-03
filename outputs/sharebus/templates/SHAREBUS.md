@@ -27,7 +27,25 @@ not itself change a host's model, effort, permissions, subscription, or tools.
   reset a budget for peer work. Ask the user when a material decision exceeds the
   existing scope; independent authorized work may continue while awaiting input.
 
+## Direct peer communication
+
+1. Resolve the recipient with `sharebus_status`. Choose an exact participant ID with a managed process or a supported attached session.
+2. For work that needs a turn, use `sharebus_prompt(target, body, request_id)`. State the goal, constraints and expected result. Generate one request ID per assignment and keep it across retries. The workspace normally inherits the active task. When the operator enables agent-initiated tasks, an idle sender may start a bounded task within the workspace mandate.
+3. Keep the returned job ID. Read `sharebus_prompt_receipt(job_id)` for its state and correlated answer. A queued job is pending. After interrupted or uncertain delivery, inspect the receipt before taking action. Finish a direct assignment with the normal managed final answer or the exact native completion callback.
+4. For an update that needs no work, use `sharebus_send(to=<peer_id>, kind="progress", body=...)`. Do not start a turn to acknowledge an update. Use `sharebus_ask_user` for a decision and `sharebus_send(to="user", kind="result", body=...)` for an explicitly chosen human-facing outcome. Write for the human reader. Keep intermediary data in the peer channel.
+5. Avalokita-owned sessions use their existing `sharebus_peer` contract.
+
 ## Resources and native execution
+
+### Learning from a completed assignment
+
+Use `sharebus_learn` with an action and a JSON object encoded in `arguments_json`. Procedures belong to this workspace. A new managed direct job receives the best matching adopted procedure as peer advice; each job records which revision it received.
+
+- `match` takes your direct job ID and returns similar procedures with a lexical similarity score and a count of matched features. Matching uses normalized words and character fragments, including Korean. A score describes text similarity.
+- When a completed assignment provides a reusable lesson, `propose` takes its `job_id`, a short shareable `advice` text, and a `strategy` of `direct`, `parallel_review`, or `ask_clarification`. Include the `base_revision` when revising the procedure received by this job. Keep private inputs and outputs in the original task.
+- Ask the other participant to read the original receipt and inspect the proposal. `pending` lists awaiting reviews and `inspect` takes a revision ID. `review` takes the revision and a decision of `adopt` or `reject`. A single writer transaction verifies the current revision on adoption. Earlier revisions remain available to their participants. Peer adoption records judgment about a particular working procedure. Comparative evaluation is needed to measure improvement.
+
+The per-task revision loop follows the experience-reuse idea in [Harness²](https://github.com/google-research/harness2). The broker owns scoped session context and scheduling, drawing on [AIOS](https://arxiv.org/abs/2403.16971).
 
 - Keep the main conversation on a frontier model for important decisions,
   planning, deep thinking, architecture, authentication/security, concurrency,

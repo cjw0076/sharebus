@@ -1,17 +1,16 @@
 """Scoped metadata fixtures only; no broker, native client or model is launched."""
 from __future__ import annotations
 
-import ast
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import stat
 import subprocess
 import sys
 import threading
+import tomllib
 from types import SimpleNamespace
 
 import pytest
@@ -430,34 +429,31 @@ def test_actual_enable_and_product_import_orders_do_not_collide(live_runtime, or
     assert len(fixture["requests"]) == 1
 
 
-def test_development_and_public_allowlists_include_shared_module():
-    development = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
-    sharebus_filter = next(item["filter"] for item in development["build"]["extraResources"] if item["to"] == "sharebus")
-    assert "sidecar_registry.py" in sharebus_filter
-    manifest = json.loads((ROOT / "work/avalokita-release/source-allowlist.json").read_text(encoding="utf-8"))
-    assert {"source": "outputs/sharebus/sidecar_registry.py"} in manifest["files"]
+def test_release_manifest_and_wheel_package_include_sidecar():
+    allowed = json.loads((ROOT / "release-files.json").read_text(encoding="utf-8"))["files"]
+    packaging = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["setuptools"]
+    assert "sharebus_runtime" in packaging["packages"]
+    runtime_dir = Path(packaging["package-dir"]["sharebus_runtime"])
+    assert (ROOT / runtime_dir).resolve() == HERE
+    for name in ("sidecar_registry.py", "sharebus.py"):
+        assert (runtime_dir / name).as_posix() in allowed
+        assert (HERE / name).is_file()
 
 
 @pytest.mark.parametrize("order", ["metadata-first", "product-first"])
-def test_public_packaging_filters_support_isolated_import_and_enable(live_runtime, tmp_path, order):
+def test_release_manifest_supports_isolated_import_and_enable(live_runtime, tmp_path, order):
     fixture = live_runtime
-    config = (ROOT / "work/avalokita-release/templates/electron-builder.cjs").read_text(encoding="utf-8")
-    resources = tmp_path / "resources"
-    for source, destination in ((PRODUCT, "avalokita"), (HERE, "sharebus")):
-        match = re.search(r"from: 'outputs/" + destination + r"', to: '" + destination + r"', filter: (\[[^\]]*\])", config)
-        assert match
-        filters = ast.literal_eval(match[1])
-        if destination == "sharebus":
-            assert "sidecar_registry.py" in filters
-        for name in filters:
-            if name.endswith(".py"):
-                target = resources / destination / name
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(source / name, target)
+    allowed = json.loads((ROOT / "release-files.json").read_text(encoding="utf-8"))["files"]
+    runtime = tmp_path / "resources" / "sharebus_runtime"
+    runtime.mkdir(parents=True)
+    for name in allowed:
+        path = ROOT / name
+        if path.parent == HERE and path.suffix == ".py":
+            shutil.copyfile(path, runtime / path.name)
     result = subprocess.run([sys.executable, "-B", "-I", "-c", IMPORT_PROOF,
-                             str(resources / "avalokita"), str(resources / "sharebus"), str(fixture["workspace"]),
+                             str(PRODUCT), str(runtime), str(fixture["workspace"]),
                              str(fixture["registry"]), order, "module"], cwd=fixture["workspace"],
                             capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
     assert json.loads(result.stdout)["registered"]
-    assert list(resources.rglob("__pycache__")) == []
+    assert list(runtime.rglob("__pycache__")) == []

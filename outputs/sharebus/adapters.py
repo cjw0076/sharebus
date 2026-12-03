@@ -25,6 +25,7 @@ from discovery import MANAGED_PROVIDERS, discover_native_sessions, resolve_execu
 BUS_TOOLS = (
     "sharebus_join", "sharebus_status", "sharebus_send", "sharebus_read",
     "sharebus_publish", "sharebus_copy", "sharebus_ask_user", "sharebus_peer",
+    "sharebus_prompt", "sharebus_prompt_receipt", "sharebus_prompt_check", "sharebus_learn",
 )
 
 MAX_WIRE_BYTES = 1048576
@@ -82,6 +83,7 @@ class NativeAdapter:
         self.agent_id = agent_id
         self.token_file = Path(token_file).resolve()
         self.on_event = on_event
+        self.process_observer = None
         self.on_approval = on_approval
         if not isinstance(subscription_only, bool):
             raise ValueError("subscription_only must be a boolean.")
@@ -168,6 +170,14 @@ class NativeAdapter:
     @property
     def pid(self) -> int | None:
         return self._process.pid if self._process and self._process.poll() is None else None
+
+    def _observe_process(self, event, **values):
+        if self.process_observer:
+            try:
+                self.process_observer(event, **values)
+            except Exception:
+                # Observability never changes an already-started native operation.
+                pass
 
     def _emit(self, event: dict, *, required: bool = False) -> None:
         # This observer is public. Wire payloads, tool inputs, usage, and private
@@ -307,6 +317,12 @@ class NativeAdapter:
                 params = value.get("params") or {}
                 if value.get("method") == "item/completed":
                     item = params.get("item") or {}
+                    if self.process_observer and item.get("type") == "fileChange" and item.get("status") == "completed":
+                        changes = item.get("changes")
+                        if isinstance(changes, list):
+                            return {"method": "sharebus/fileChange", "params": {"threadId": params.get("threadId"),
+                                    "turnId": params.get("turnId"), "paths": [c.get("path") for c in changes[:32]
+                                    if isinstance(c, dict) and isinstance(c.get("path"), str)]}}
                     if item.get("type") != "agentMessage":
                         return None
                 return value
@@ -452,6 +468,8 @@ class NativeAdapter:
             text=True, encoding="utf-8", errors="replace", bufsize=1,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
+        self._observe_process("launch", pid=self._process.pid, executable=str(command[0]), cwd=str(self.workspace),
+                              relay_tools=os.environ.get("SHAREBUS_NATIVE_TOOLS") == "relay")
         for stream, parse in [(self._process.stdout, True), (self._process.stderr, False)]:
             threading.Thread(
                 target=self._reader,
@@ -472,6 +490,7 @@ class NativeAdapter:
                 params.update({"threadId": resume_id, "excludeTurns": True})
             result = self._request("thread/resume" if resume_id else "thread/start", params, self.startup_timeout)
             self._remember_session(result.get("thread", {}).get("id"))
+            self._observe_process("model", model=result.get("model"))
             return self.session_id
         except Exception:
             self.close()
@@ -803,6 +822,7 @@ class NativeAdapter:
         self._accepted_turn(turn_id)
         messages: dict[str, str] = {}
         deltas: dict[str, str] = {}
+        final_answer: str | None = None
         while True:
             event = self._next(deadline)
             if "id" in event and "method" in event:
@@ -815,16 +835,23 @@ class NativeAdapter:
             if event_turn and event_turn != self._turn_id:
                 continue
             method = event.get("method")
-            if method == "item/agentMessage/delta":
+            if method == "sharebus/fileChange" and event_turn == self._turn_id and params.get("threadId") == self.session_id:
+                for path in params["paths"]:
+                    self._observe_process("file", operation="fileChange", path=path)
+            elif method == "item/agentMessage/delta":
                 item_id = str(params.get("itemId", "final"))
                 deltas[item_id] = deltas.get(item_id, "") + str(params.get("delta", ""))
             elif method == "item/completed":
                 item = params.get("item") or {}
                 if item.get("type") == "agentMessage" and isinstance(item.get("text"), str):
-                    messages[str(item.get("id", "final"))] = item["text"]
+                    phase = item.get("phase")
+                    if phase == "final_answer":
+                        final_answer = item["text"]
+                    # A completed commentary item also suppresses delta-only fallback.
+                    messages[str(item.get("id", "final"))] = item["text"] if phase in (None, "final_answer") else ""
             elif method == "turn/completed":
                 status = str((params.get("turn") or {}).get("status", "")).lower()
-                text = "\n".join((messages or deltas).values())
+                text = final_answer if final_answer is not None else "\n".join(filter(None, (messages or deltas).values()))
                 success = status == "completed" and not self._needs_human
                 return self._result(text, success,
                     None if success else ("Native tool permission requires human review." if self._needs_human else "Codex did not complete the turn successfully."))
@@ -841,10 +868,27 @@ class NativeAdapter:
             self._write({"event": "user", "message": {"content": prompt}}, input_attempt=True)
         deadline = self._deadline or time.monotonic() + timeout
         text_parts: list[str] = []
+        pending_files = {}
         while True:
             event = self._next(deadline)
             kind = event.get("type", event.get("event"))
             if self.provider == "claude":
+                if (self.process_observer and kind in {"assistant", "user"} and event.get("parent_tool_use_id") is None
+                        and event.get("session_id") == self.session_id and self.session_id):
+                    for block in (event.get("message") or {}).get("content", []):
+                        if not isinstance(block, dict):
+                            continue
+                        if (block.get("type") == "tool_use" and block.get("name") in {"Read", "Write", "Edit"}
+                                and isinstance(block.get("id"), str) and len(pending_files) < 64):
+                            args = block.get("input")
+                            if isinstance(args, dict) and isinstance(args.get("file_path"), str):
+                                pending_files[block["id"]] = (block["name"], args["file_path"][:1025])
+                        elif block.get("type") == "tool_result" and isinstance(block.get("tool_use_id"), str):
+                            record = pending_files.pop(block["tool_use_id"], None)
+                            if record and not block.get("is_error"):
+                                self._observe_process("file", operation=record[0], path=record[1])
+                if kind == "system" and event.get("subtype") == "init":
+                    self._observe_process("model", model=event.get("model"))
                 if event.get("session_id"):
                     self._remember_session(event["session_id"])
                 if kind in {"user", "assistant", "control_request", "result"} and self.session_id:
@@ -924,3 +968,6 @@ class NativeAdapter:
                         process.wait(timeout=2)
         except (OSError, ValueError):
             pass
+        code = process.poll()
+        if code is not None:
+            self._observe_process("exit", exit_code=code)

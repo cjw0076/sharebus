@@ -84,7 +84,9 @@ def build(source: Path, material_path: Path, expected: str, roots: dict[str, Pat
     (output / "RUNTIME-LICENSES.json").write_text(json.dumps(material["dependencies"], indent=2, sort_keys=True) + "\n", encoding="utf-8")
     public_files = [{"path": path.relative_to(output).as_posix(), "sha256": digest(path.read_bytes()), "size": path.stat().st_size}
                     for path in sorted(output.rglob("*")) if path.is_file()]
-    bundle_manifest = {"schema": "sharebus-windows-bundle/1", "version": "0.1.0a1", "source": source_result,
+    import tomllib
+    package_version = tomllib.loads(read_regular(source, "pyproject.toml").decode("utf-8"))["project"]["version"]
+    bundle_manifest = {"schema": "sharebus-windows-bundle/1", "version": package_version, "source": source_result,
                        "private_candidate_only": private_candidate,
                        "source_manifest_sha256": digest((source / "SOURCE-MANIFEST.json").read_bytes()),
                        "runtime_material_sha256": expected, "files": public_files}

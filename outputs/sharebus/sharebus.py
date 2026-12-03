@@ -295,6 +295,19 @@ def main(argv: list[str] | None = None) -> int:
     send.add_argument("--to", default="all")
     send.add_argument("--kind", default="task")
     send.add_argument("--budget", default=24, type=int)
+    prompt = sub.add_parser("prompt", help="Submit one task to an exact native session or managed process")
+    prompt.add_argument("target", help="Exact agent ID from status")
+    prompt.add_argument("body")
+    prompt.add_argument("--request-id", required=True, help="Reuse this ID when retrying the same task")
+    receipt = sub.add_parser("receipt", help="Read the current state and result of a direct prompt")
+    receipt.add_argument("job_id", type=uuid.UUID)
+    roots = sub.add_parser("agent-roots", help="Control whether agents can initiate bounded workspace tasks")
+    roots.add_argument("action", choices=("status", "on", "off"), nargs="?", default="status")
+    wrapped = sub.add_parser("app-register", help="Register a cooperative app under a stable workspace key")
+    wrapped.add_argument("app_key")
+    wrapped.add_argument("label")
+    word = sub.add_parser("word", help="Connect Microsoft Word and wait for document text in this terminal")
+    word.add_argument("--once", action="store_true", help="Exit after handling one document")
     chat = sub.add_parser("chat")
     chat.add_argument("--to", default="all")
     events = sub.add_parser("events")
@@ -326,6 +339,27 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(client.request("/api/control", {"action": args.command}), ensure_ascii=False, indent=2))
         elif args.command == "send":
             print(json.dumps(client.request("/api/message", {"to": args.to, "body": args.body, "kind": args.kind, "budget": args.budget}), ensure_ascii=False, indent=2))
+        elif args.command == "prompt":
+            value = client.request("/api/prompt", {"target": args.target, "body": args.body, "request_id": args.request_id})
+            print(json.dumps(value, ensure_ascii=False, indent=2))
+        elif args.command == "receipt":
+            print(json.dumps(client.request(f"/api/prompt/{args.job_id}"), ensure_ascii=False, indent=2))
+        elif args.command == "word":
+            from runpy import run_path
+            connector = run_path(str(Path(__file__).with_name("examples") / "word_document.py"))
+            try:
+                connector["connect"](client, once=args.once)
+            except KeyboardInterrupt:
+                return 130
+        elif args.command == "app-register":
+            print(json.dumps(client.request("/api/wrapped/register", {"app_key": args.app_key, "label": args.label}),
+                             ensure_ascii=False, indent=2))
+        elif args.command == "agent-roots":
+            if args.action == "status":
+                value = {"agent_roots_enabled": client.request("/api/state")["agent_roots_enabled"]}
+            else:
+                value = client.request("/api/agent-roots", {"enabled": args.action == "on"})
+            print(json.dumps(value, ensure_ascii=False, indent=2))
         elif args.command == "events":
             print(json.dumps(client.request(f"/api/events?after={args.after}"), ensure_ascii=False, indent=2))
         elif args.command == "recover":

@@ -16,7 +16,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, cast
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from store import BusError, BusStore
 from supervisor import Supervisor
@@ -101,10 +101,14 @@ class BusHTTPServer(ThreadingHTTPServer):
 
     def state(self, actor: str = "user") -> dict[str, Any]:
         agents = self.store.agents()
+        standalone = not self.supervisor.hosted_only and not callable(self.avalokita_peer)
+        direct_supported = standalone and self.native_enabled and not self.stopping
+        targets = self.store.direct_prompt_targets(actor) if direct_supported else set()
         jobs = self.store.jobs()
         hosted = self.supervisor.hosted_state()
         owned = {item["agent_id"]: item for item in hosted["sessions"]}
         for agent in agents:
+            agent["direct_prompt_available"] = agent["id"] in targets
             managed = agent["mode"].startswith("managed")
             native = agent["mode"] == "native_attached"
             agent["wake_supported"] = (managed or (native and agent["channel_verified"])) and self.native_enabled
@@ -113,6 +117,9 @@ class BusHTTPServer(ThreadingHTTPServer):
             agent["pending_jobs"] = sum(job["agent_id"] == agent["id"] and job["state"] == "queued" for job in jobs)
             agent["tool_scope"] = "native_cli_session" if managed else "attached_app_session"
             agent["attachment_status"] = "managed" if managed else "native_delivery_verified" if native and agent["channel_verified"] else "native_bridge_pending_verification" if native else "registered_polling"
+            if agent["mode"] == "wrapped_app":
+                agent.update(transport="wrapped_app", channel="wrapped_app", tool_scope="registered_app",
+                             attachment_status="wrapped_app", wake_channel_available=agent["id"] in targets)
             if is_hosted(agent):
                 session = owned.get(agent["id"], {})
                 agent.update(transport="hosted_cli", hosted_enabled=session.get("enabled", False) and callable(self.avalokita_peer),
@@ -122,6 +129,8 @@ class BusHTTPServer(ThreadingHTTPServer):
                              desktop_capabilities_verified=False)
         return {"workspace": {"path": str(self.store.workspace), "id": self.store.workspace_id},
                 "paused": self.store.paused(), "agents": agents, "discovery": self.discovery, "jobs": jobs,
+                "agent_roots_enabled": self.store.agent_roots_enabled(),
+                "direct_prompt_supported": direct_supported,
                 "discovery_state": self.discovery_state,
                 "auto": self.store.auto_state(),
                 "active_jobs": self.store.active_jobs(),
@@ -159,6 +168,15 @@ class BusHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def _json(self, data: Any, status: int = 200, extra: dict[str, str] | None = None) -> None:
+        actor = getattr(self, "_inspected_actor", None)
+        if self.command == "POST" and actor and actor != "user" and 200 <= status < 300:
+            from session_inspector import ROUTES, observe_route
+            route = urlsplit(self.path).path
+            if route in ROUTES:
+                try:
+                    observe_route(self.server.store, actor, route)
+                except Exception:
+                    pass  # A diagnostic failure must not trigger retry of a completed operation.
         payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self._headers(status, "application/json; charset=utf-8", len(payload), extra)
         self.wfile.write(payload)
@@ -183,6 +201,10 @@ class BusHandler(BaseHTTPRequestHandler):
     def _operator(actor: str) -> None:
         if actor != "user":
             raise BusError("Human operator capability required", 403)
+
+    def _standalone(self) -> None:
+        if self.server.supervisor.hosted_only or callable(self.server.avalokita_peer):
+            raise BusError("Use the hosted peer interface for this workspace", 409)
 
     def _body(self) -> dict[str, Any]:
         if self.headers.get("Transfer-Encoding"):
@@ -253,8 +275,43 @@ class BusHandler(BaseHTTPRequestHandler):
                 self._static(parsed.path)
                 return
             actor = self._actor()
+            wrapped_actor = actor != "user" and self.server.store.agent(actor)["mode"] == "wrapped_app"
+            if wrapped_actor:
+                if not parsed.path.startswith("/api/artifacts/"):
+                    raise BusError("Use the lease-bound app interface", 403)
+                self._standalone()
+                if not self.server.native_enabled or self.server.stopping:
+                    raise BusError("App sessions are unavailable in this daemon", 409)
+                from wrapped_app import verify_read
+                verify_read(self.server.store, actor, self.headers.get("X-Sharebus-App-Session", ""))
             if parsed.path == "/api/state":
                 self._json(self.server.state(actor))
+            elif parsed.path == "/api/orchestration":
+                self._operator(actor)
+                from orchestration_view import orchestration_view
+                self._json(orchestration_view(self.server.store))
+            elif parsed.path.startswith("/api/sessions/"):
+                self._operator(actor)
+                from session_inspector import inspect_session
+                self._json(inspect_session(self.server.store, parsed.path.removeprefix("/api/sessions/"), self.server.supervisor))
+            elif parsed.path == "/api/human-view":
+                self._operator(actor)
+                from human_view import human_view
+                query = parse_qs(parsed.query, keep_blank_values=True)
+                before = None
+                if query:
+                    if set(query) != {"before"} or len(query["before"]) != 1:
+                        raise BusError("Supply one positive integer before cursor")
+                    value = query["before"][0]
+                    if not value.isascii() or not value.isdecimal() or len(value) > 19:
+                        raise BusError("Invalid human view cursor")
+                    before = int(value)
+                    if not 0 < before <= 2**63 - 1:
+                        raise BusError("Invalid human view cursor")
+                self._json(human_view(self.server.store, before=before))
+            elif parsed.path.startswith("/api/prompt/"):
+                self._standalone()
+                self._json(self.server.store.prompt_receipt(actor, unquote(parsed.path.removeprefix("/api/prompt/"))))
             elif parsed.path == "/api/hosted":
                 self._operator(actor)
                 if not callable(self.server.avalokita_peer):
@@ -286,10 +343,19 @@ class BusHandler(BaseHTTPRequestHandler):
                 self._json({"artifacts": artifacts})
             elif parsed.path.startswith("/api/artifacts/"):
                 artifact_id = parsed.path.removeprefix("/api/artifacts/")
-                record, source = self.server.store.artifact_file(artifact_id)
+                record, source = (self.server.store.artifact_file(artifact_id, owner=actor) if wrapped_actor
+                                  else self.server.store.artifact_file(artifact_id))
                 self.server.store.guard_workspace()
                 payload = source.read_bytes()
-                self._headers(200, "application/octet-stream", len(payload), {"Content-Disposition": f"attachment; filename=\"sharebus-{record['id']}\""})
+                if wrapped_actor:
+                    verify_read(self.server.store, actor, self.headers.get("X-Sharebus-App-Session", ""))
+                filename = record["filename"]
+                extension = Path(filename).suffix[1:]
+                fallback = "sharebus-download"
+                if extension.isascii() and extension.isalnum():
+                    fallback += "." + extension
+                disposition = f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(filename, safe='')}"
+                self._headers(200, "application/octet-stream", len(payload), {"Content-Disposition": disposition})
                 self.wfile.write(payload)
             else:
                 raise BusError("Not found", 404)
@@ -301,6 +367,7 @@ class BusHandler(BaseHTTPRequestHandler):
             self._json({"error": "Internal broker error"}, 500)
 
     def do_POST(self) -> None:
+        self._inspected_actor = None
         release = None
         try:
             self._check_host()
@@ -318,11 +385,56 @@ class BusHandler(BaseHTTPRequestHandler):
                 self._json(self.server.store.redeem_auto(body))
                 return
             actor = self._actor()
+            self._inspected_actor = actor
+            if (actor != "user" and not path.startswith("/api/wrapped/")
+                    and self.server.store.agent(actor)["mode"] == "wrapped_app"):
+                raise BusError("Use the lease-bound app interface", 403)
             if path in {"/api/hosted", "/api/hosted/approval"} and self.server.acquire_work is not None:
                 release = self.server.acquire_work()
                 if release is None:
                     raise BusError("Owned workspace service is closing", 409)
-            if path == "/api/message":
+            if path == "/api/agent-roots":
+                self._operator(actor)
+                self._standalone()
+                if set(body) != {"enabled"} or not isinstance(body["enabled"], bool):
+                    raise BusError("Supply a boolean enabled field")
+                self.server.store.set_agent_roots(body["enabled"])
+                self._json({"agent_roots_enabled": body["enabled"]})
+            elif path == "/api/wrapped/register":
+                self._operator(actor)
+                self._standalone()
+                from wrapped_app import register_app
+                self._json(register_app(self.server.store, body))
+            elif path.startswith("/api/wrapped/"):
+                self._standalone()
+                if not self.server.native_enabled or self.server.stopping:
+                    raise BusError("App sessions are unavailable in this daemon", 409)
+                from wrapped_app import app_request
+                self._json(app_request(self.server.store, actor, path.removeprefix("/api/wrapped/"), body))
+            elif path == "/api/learning":
+                self._standalone()
+                if set(body) != {"action", "arguments"}:
+                    raise BusError("Supply a learning action and its arguments")
+                if actor != "user" and is_hosted(self.server.store.agent(actor)):
+                    raise BusError("Owned sessions require their own integration", 409)
+                from task_learning import learning
+                self._json(learning(self.server.store, actor, body["action"], body["arguments"]))
+            elif path == "/api/prompt/check":
+                self._standalone()
+                if set(body) - {"job_ids", "wait_ms"} or "job_ids" not in body:
+                    raise BusError("Supply job_ids and optionally wait_ms")
+                from coordination import check_prompts
+                self._json(check_prompts(self.server.store, actor, body["job_ids"], body.get("wait_ms", 0)))
+            elif path == "/api/prompt":
+                self._standalone()
+                if not self.server.native_enabled or self.server.stopping:
+                    raise BusError("Native prompt dispatch is unavailable in this daemon", 409)
+                if set(body) != {"target", "body", "request_id"} or not all(isinstance(v, str) for v in body.values()):
+                    raise BusError("Supply target, body and request_id as strings")
+                result = self.server.store.direct_prompt(actor, body["target"], body["body"], body["request_id"])
+                self.server.supervisor.wake()
+                self._json(result)
+            elif path == "/api/message":
                 if self.server.discovery_state == "pending" and not self.server.store.agents() and body.get("to", "all") != "user":
                     raise BusError("Agent discovery is still running; retry this input after participants are ready", 409)
                 kwargs = {"budget": body.get("budget", 24), "lifetime": body.get("deadline_seconds", 3600)} if actor == "user" else {}
