@@ -470,6 +470,8 @@ def test_readonly_probe_fails_closed_without_enqueue(bus, failure):
 
 
 def test_probe_cache_refreshes_after_binary_update_and_prefers_desktop_over_path(bus, monkeypatch):
+    # Windows may run "ver" to detect architecture; the fixture intercepts only Codex probes.
+    monkeypatch.setattr(discovery.platform, "machine", lambda: "AMD64")
     local = bus.root / "local"
     desktop = local / "OpenAI/Codex/bin/bundled/codex.exe"
     desktop.parent.mkdir(parents=True)

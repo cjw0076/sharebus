@@ -442,10 +442,10 @@
       "transform": "identity"
     },
     {
-      "original_sha256": "c5744cfd1e217b0df5fc9ca3ea4a21c9592c0ae111eafcb92b8d1806c8c1dd03",
+      "original_sha256": "5db7675df6975e26b6a2b6d4e9d2507041a671bd0e92ae267421867c7a7c669e",
       "path": "outputs/sharebus/tests/test_codex_bridge.py",
-      "sha256": "c5744cfd1e217b0df5fc9ca3ea4a21c9592c0ae111eafcb92b8d1806c8c1dd03",
-      "size": 27571,
+      "sha256": "5db7675df6975e26b6a2b6d4e9d2507041a671bd0e92ae267421867c7a7c669e",
+      "size": 27737,
       "source_class": "authored",
       "transform": "identity"
     },
@@ -987,6 +987,6 @@
     }
   ],
   "schema": "sharebus-source-manifest/1",
-  "selection_sha256": "a7426ef9a57216fd16b3b4d68c624adebf7ae5e429fcb4bcc5877c5af6d7b7fc",
+  "selection_sha256": "4042242813e070fc12a4c752f6c4c727abe7782b028bf0733f7a00c5ea9a0fcd",
   "standalone_core": "standalone-desktop-with-subscription-guard"
 }
